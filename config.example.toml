@@ -1,0 +1,7 @@
+# Add this block to the host config; use your actual absolute paths.
+# Keep the same server name to preserve the names of discovered tools.
+[mcp.servers.google_tasks]
+command = "/absolute/path/to/MyLocalLLMCLI-MCP_GoogleTasks/.venv/bin/python"
+args = ["/absolute/path/to/MyLocalLLMCLI-MCP_GoogleTasks/google_tasks_mcp.py"]
+slash_command = "Gtasks"
+timeout = 30

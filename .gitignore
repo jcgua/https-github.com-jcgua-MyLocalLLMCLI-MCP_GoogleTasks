@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.DS_Store
+.coverage
+.pytest_cache/
+
+/config.toml
+
+# Never commit OAuth client configuration or user tokens.
+credentials.json
+token.json
+client_secret*.json
+.token-*
