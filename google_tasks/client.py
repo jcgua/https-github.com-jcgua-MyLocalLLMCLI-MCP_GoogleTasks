@@ -1,7 +1,8 @@
 """Minimal bounded, read-only wrapper around the Google Tasks REST API."""
 
-from datetime import date
+from datetime import date, datetime, time, timezone
 import json
+import re
 from urllib.parse import quote
 
 from .auth import ConnectorError, TokenStore, access_token
@@ -34,6 +35,50 @@ def _page_params(page_size: int, page_token: str | None) -> dict:
             raise ConnectorError("Invalid page token; use next_page_token from the preceding page.")
         result["pageToken"] = page_token
     return result
+
+
+def _date_bound(value: str, name: str, *, upper: bool, completion: bool) -> str:
+    """Normalize date bounds to RFC 3339 UTC, without consulting Google."""
+    try:
+        if not isinstance(value, str) or len(value) > 32:
+            raise ValueError
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            day = date.fromisoformat(value)
+            # Completion is an instant: dates refer to the server's local
+            # calendar day. Due dates are calendar dates stored at UTC midnight.
+            instant = datetime.combine(day, time.max if upper else time.min)
+            instant = (instant.astimezone(timezone.utc) if completion else
+                       instant.replace(tzinfo=timezone.utc))
+        elif completion and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+            # Python normalizes some out-of-range offset minutes; reject them.
+            if not value.endswith("Z") and (int(value[-5:-3]) > 23 or int(value[-2:]) > 59):
+                raise ValueError
+            instant = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        else:
+            raise ValueError
+        return instant.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        form = "YYYY-MM-DD or an RFC3339 timestamp with explicit timezone" if completion else "YYYY-MM-DD"
+        raise ConnectorError(f"{name} must be a valid {form}.") from None
+
+
+def _date_filters(completed_min, completed_max, due_min, due_max) -> dict:
+    filters = {}
+    for prefix, lower, upper, completion in (
+            ("completed", completed_min, completed_max, True),
+            ("due", due_min, due_max, False)):
+        for suffix, value in (("Min", lower), ("Max", upper)):
+            if value is not None:
+                filters[prefix + suffix] = _date_bound(
+                    value, f"{prefix}_{suffix.lower()}", upper=suffix == "Max",
+                    completion=completion)
+        # Both normalized values use UTC and the same fixed-width format.
+        if (prefix + "Min" in filters and prefix + "Max" in filters and
+                filters[prefix + "Min"] > filters[prefix + "Max"]):
+            raise ConnectorError(f"{prefix}_min must not be later than {prefix}_max.")
+    return filters
 
 
 def _bounded_json(value: dict) -> str:
@@ -155,14 +200,19 @@ class GoogleTasksClient:
                           task=False, page_size=page_size)
 
     def list_tasks(self, list_id, page_size=DEFAULT_PAGE_SIZE, page_token=None,
-                   include_completed=False):
+                   include_completed=False, *, completed_min=None, completed_max=None,
+                   due_min=None, due_max=None):
         params = _page_params(page_size, page_token)
         if type(include_completed) is not bool:
             raise ConnectorError("include_completed must be a boolean.")
-        flag = "true" if include_completed else "false"
+        filters = _date_filters(completed_min, completed_max, due_min, due_max)
+        # A completion-date query always includes completed (including hidden)
+        # tasks, even if the caller leaves include_completed at its default.
+        flag = "true" if include_completed or completed_min is not None or completed_max is not None else "false"
         params.update({"fields": "nextPageToken,items(id,title,status,due,completed,parent)",
                        "showCompleted": flag, "showHidden": flag,
                        "showDeleted": "false", "showAssigned": "false"})
+        params.update(filters)
         return self._page(self.transport.get(f"/lists/{_id(list_id)}/tasks", params),
                           task=True, page_size=page_size)
 

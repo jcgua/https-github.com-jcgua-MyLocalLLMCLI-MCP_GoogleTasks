@@ -16,6 +16,14 @@ def create_server(client_factory=GoogleTasksClient):
     PageSize = Annotated[int, Field(ge=1, le=10)]
     PageToken = Annotated[str, Field(min_length=1, max_length=1024)] | None
     ItemID = Annotated[str, Field(min_length=1, max_length=512)]
+    CompletedMin = Annotated[str, Field(min_length=10, max_length=32,
+        description="Earliest completion: local YYYY-MM-DD or RFC3339 timestamp with timezone.")] | None
+    CompletedMax = Annotated[str, Field(min_length=10, max_length=32,
+        description="Latest completion: local YYYY-MM-DD (whole day) or RFC3339 timestamp with timezone.")] | None
+    DueMin = Annotated[str, Field(min_length=10, max_length=10,
+        description="Earliest due date, YYYY-MM-DD.")] | None
+    DueMax = Annotated[str, Field(min_length=10, max_length=10,
+        description="Latest due date, inclusive YYYY-MM-DD.")] | None
 
     app = FastMCP("Google Tasks (read-only)")
     annotations = ToolAnnotations(readOnlyHint=True, openWorldHint=True,
@@ -30,9 +38,13 @@ def create_server(client_factory=GoogleTasksClient):
 
     @app.tool(annotations=annotations, structured_output=False)
     def list_tasks(list_id: ItemID, page_size: PageSize = 5, page_token: PageToken = None,
-                   include_completed: bool = False) -> str:
-        """List tasks by list ID, with titles, IDs, status and due dates. Pending only by default."""
-        return _bounded_json(client_factory().list_tasks(list_id, page_size, page_token, include_completed))
+                   include_completed: bool = False, completed_min: CompletedMin = None,
+                   completed_max: CompletedMax = None, due_min: DueMin = None,
+                   due_max: DueMax = None) -> str:
+        """List tasks by list ID with status, due and completion dates. Filter on Google using completed_min/max (automatically includes completed and hidden tasks) or due_min/max. Pending by default. Reuse filters with next_page_token."""
+        return _bounded_json(client_factory().list_tasks(
+            list_id, page_size, page_token, include_completed, completed_min=completed_min,
+            completed_max=completed_max, due_min=due_min, due_max=due_max))
 
     @app.tool(annotations=annotations, structured_output=False)
     def get_task(list_id: ItemID, task_id: ItemID) -> str:
