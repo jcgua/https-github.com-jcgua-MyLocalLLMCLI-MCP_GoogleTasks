@@ -1,6 +1,6 @@
 # MyLocalLLMCLI MCP Google Tasks
 
-Version: 0.1.0
+Version: 0.2.0
 
 Standalone Python 3.11+ read-only Google Tasks MCP server, extracted from
 MyLocalLLMCLI v0.3.1. No dependency on the CLI or Ollama.
@@ -178,7 +178,7 @@ reduce page size or set `/context 8192` if model memory permits.
 | Tool | Inputs | Output |
 | --- | --- | --- |
 | `list_tasklists` | `page_size` (1–10, default 5), optional `page_token` | Page of list IDs and titles, `next_page_token`, `has_more`. |
-| `list_tasks` | `list_id`, page size/token, `include_completed` (default false) | Page of task IDs, titles, status, due date, completion and parent when available. |
+| `list_tasks` | `list_id`, page size/token, `include_completed` (default false), optional `completed_min`, `completed_max`, `due_min`, `due_max` | Page of task IDs, titles, status, due date, completion and parent when available. |
 | `get_task` | `list_id`, `task_id` | Task details, including bounded notes and the last update when available. |
 
 A list call returns a single page; continue with the exact
@@ -189,6 +189,47 @@ Including completed tasks also requests hidden completed tasks, as required
 by the API for tasks completed in first-party clients. The Tasks API's due
 field is a calendar date, not a precise time; the connector returns
 `due_date` as YYYY-MM-DD.
+
+### Server-side date filters (v0.2.0)
+
+Date filters are optional and sent directly to Google's
+[tasks.list](https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/list)
+endpoint. The connector does not need to download and scan the full account history.
+
+| Parameter | Accepted value | Meaning |
+| --- | --- | --- |
+| `completed_min` | Local YYYY-MM-DD or RFC 3339 timestamp with timezone | Earliest completion |
+| `completed_max` | Local YYYY-MM-DD or RFC 3339 timestamp with timezone | Latest completion |
+| `due_min` | YYYY-MM-DD | Earliest due date |
+| `due_max` | YYYY-MM-DD | Latest due date |
+
+Calendar-date bounds include the whole first and last day. For completion
+dates, a date without a time is interpreted in the server's OS timezone
+and converted to UTC; use an explicit timezone-bearing RFC 3339 timestamp
+if the intended timezone differs. Due dates are calendar dates and are
+normalized to UTC day bounds, without local timezone shifting. Timestamp
+inputs require seconds and accept up to six fractional-second digits.
+Any completion bound automatically requests completed and hidden tasks.
+Due-only filters preserve the default pending-only behavior unless
+`include_completed` is true. Invalid and reversed ranges fail before an
+API call. Filters can be combined; preserve them and the list ID when
+continuing with a page token.
+
+For example, to query tasks completed from December 7 through December 13,
+2026 in the server's local timezone, call `list_tasks` with arguments
+like these (use a real list ID from `list_tasklists`):
+
+```json
+{
+  "list_id": "<list ID>",
+  "completed_min": "2026-12-07",
+  "completed_max": "2026-12-13"
+}
+```
+
+Or ask the CLI: `/Gtasks What tasks did I complete in the week of December 7?`
+No new tools, OAuth scopes, or host modifications are required; disconnect
+and reconnect the server after updating so the host discovers the new schema.
 
 To keep local context usage predictable, list results omit notes.
 Long titles and detailed notes are bounded and marked `content_truncated`.
@@ -223,7 +264,7 @@ Run from this repository root:
 
 Offline tests cover credential storage, scope rejection, loopback authorization
 parameters, refresh adapter behavior, fixed Google HTTPS requests with
-redirects disabled, paging, result bounds, and real stdio MCP discovery and
+redirects disabled, paging, date filters and validation, result bounds, and real stdio MCP discovery and
 tool invocation with a simulated Google API. No real Google account or live
 OAuth consent is used by automated tests. Live authorization and API access
 must be tested by the account owner on the Mac.
@@ -236,4 +277,4 @@ References: [Desktop OAuth](https://developers.google.com/identity/protocols/oau
 
 Recurring-task occurrences visible in Calendar may not be exposed by the Tasks
 API in the same form. The server does not query Calendar, expand recurring
-occurrences, or perform server-side date filtering.
+occurrences, or recover tasks deleted from Google Tasks.

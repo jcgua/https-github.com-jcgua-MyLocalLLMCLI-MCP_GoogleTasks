@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import stat
 import sys
@@ -173,6 +174,80 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.transport.get.call_args.args[1]["showCompleted"], "true")
         self.assertEqual(self.transport.get.call_args.args[1]["showHidden"], "true")
         self.assertEqual(self.transport.get.call_args.args[1]["showDeleted"], "false")
+        self.assertNotIn("completedMin", self.transport.get.call_args.args[1])
+        self.assertNotIn("dueMin", self.transport.get.call_args.args[1])
+
+    def test_completion_filters_enable_hidden_and_completed_automatically(self):
+        self.transport.get.return_value = {"items": [
+            {"id": "t1", "status": "completed", "completed": "2026-12-10T17:00:00Z"}],
+            "nextPageToken": "next"}
+        result = self.client.list_tasks("list1", completed_min="2026-12-07T00:00:00-06:00",
+                                        completed_max="2026-12-13T23:59:59.999999-06:00")
+        params = self.transport.get.call_args.args[1]
+        self.assertEqual(params["completedMin"], "2026-12-07T06:00:00.000000Z")
+        self.assertEqual(params["completedMax"], "2026-12-14T05:59:59.999999Z")
+        self.assertEqual(params["showCompleted"], "true")
+        self.assertEqual(params["showHidden"], "true")
+        self.assertEqual(result["items"][0]["completed"], "2026-12-10T17:00:00Z")
+        self.assertTrue(result["has_more"])
+        self.assertEqual(result["next_page_token"], "next")
+
+    def test_local_completion_dates_cover_full_days(self):
+        self.transport.get.return_value = {"items": []}
+        self.client.list_tasks("list1", completed_min="2026-12-07", completed_max="2026-12-13")
+        params = self.transport.get.call_args.args[1]
+        expected_min = datetime(2026, 12, 7).astimezone(timezone.utc)
+        expected_max = datetime(2026, 12, 13, 23, 59, 59, 999999).astimezone(timezone.utc)
+        self.assertEqual(params["completedMin"], expected_min.isoformat(timespec="microseconds").replace("+00:00", "Z"))
+        self.assertEqual(params["completedMax"], expected_max.isoformat(timespec="microseconds").replace("+00:00", "Z"))
+
+    def test_due_dates_are_calendar_dates_and_do_not_enable_completed(self):
+        self.transport.get.return_value = {"items": []}
+        self.client.list_tasks("list1", due_min="2026-12-07", due_max="2026-12-13")
+        params = self.transport.get.call_args.args[1]
+        self.assertEqual(params["dueMin"], "2026-12-07T00:00:00.000000Z")
+        self.assertEqual(params["dueMax"], "2026-12-13T23:59:59.999999Z")
+        self.assertEqual(params["showCompleted"], "false")
+        self.assertEqual(params["showHidden"], "false")
+
+    def test_all_filters_and_pagination_are_forwarded(self):
+        self.transport.get.return_value = {"items": []}
+        self.client.list_tasks("list1", 2, "previous", completed_min="2026-12-07T00:00:00Z",
+                               completed_max="2026-12-13T23:59:59Z",
+                               due_min="2026-12-01", due_max="2026-12-01")
+        params = self.transport.get.call_args.args[1]
+        self.assertEqual(params["maxResults"], 2)
+        self.assertEqual(params["pageToken"], "previous")
+        self.assertEqual(params["completedMin"], "2026-12-07T00:00:00.000000Z")
+        self.assertEqual(params["completedMax"], "2026-12-13T23:59:59.000000Z")
+        self.assertEqual(params["dueMin"], "2026-12-01T00:00:00.000000Z")
+        self.assertEqual(params["dueMax"], "2026-12-01T23:59:59.999999Z")
+
+    def test_one_sided_completion_filter(self):
+        self.transport.get.return_value = {}
+        self.client.list_tasks("list1", completed_max="2026-12-13")
+        params = self.transport.get.call_args.args[1]
+        self.assertNotIn("completedMin", params)
+        self.assertIn("completedMax", params)
+        self.assertEqual(params["showCompleted"], "true")
+
+    def test_invalid_date_filters_fail_before_network(self):
+        for filters in [
+            {"completed_min": "2026-02-30"},
+            {"completed_max": "2026-12-13T12:00:00"},
+            {"completed_min": "2026-12-13T00:00:00+01:60"},
+            {"completed_min": "2026-12-13T00:00:00+24:00"},
+            {"completed_max": "2026-12-13T00:00:00Z\n"},
+            {"completed_min": "2026-12-13", "completed_max": "2026-12-07"},
+            {"completed_min": "2026-12-07T01:00:00-06:00", "completed_max": "2026-12-07T06:00:00Z"},
+            {"due_min": "2026-12-13", "due_max": "2026-12-07"},
+            {"due_min": "2026-12-07T00:00:00Z"},
+            {"due_min": "20261207"},
+            {"due_max": True},
+        ]:
+            with self.subTest(filters=filters), self.assertRaises(ConnectorError):
+                self.client.list_tasks("list1", **filters)
+        self.transport.get.assert_not_called()
 
     def test_detail_limits_notes_and_ignores_links(self):
         self.transport.get.return_value = {"id": "t1", "title": "Task", "notes": "N" * 2000,
@@ -290,6 +365,47 @@ class MCPIntegrationTest(unittest.IsolatedAsyncioTestCase):
                                      [{"id": "l1", "title": "Demo list"}])
                     self.assertIsNone(result.structuredContent)
                     result = await session.call_tool("list_tasklists", {"page_size": 99})
+                    self.assertTrue(result.isError)
+
+    async def test_real_mcp_date_filter_contract(self):
+        """Validate the real tool schema and transport query, not only Python calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_server.py"
+            repo = Path(__file__).resolve().parents[1]
+            script.write_text(
+                f"import sys\nsys.path.insert(0, {str(repo)!r})\n"
+                "from google_tasks_mcp import create_server\n"
+                "from google_tasks.client import GoogleTasksClient\n"
+                "class Fake:\n"
+                "    def get(self,path,params):\n"
+                "        assert path == '/lists/l1/tasks'\n"
+                "        assert params['completedMin'] == '2026-12-07T06:00:00.000000Z'\n"
+                "        assert params['completedMax'] == '2026-12-14T05:59:59.999999Z'\n"
+                "        assert params['dueMin'] == '2026-12-01T00:00:00.000000Z'\n"
+                "        assert params['dueMax'] == '2026-12-31T23:59:59.999999Z'\n"
+                "        assert params['showCompleted'] == params['showHidden'] == 'true'\n"
+                "        return {'items':[{'id':'t1','title':'Done','status':'completed',"
+                "'completed':'2026-12-10T17:00:00Z'}]}\n"
+                "create_server(lambda: GoogleTasksClient(Fake())).run(transport='stdio')\n")
+            params = StdioServerParameters(command=sys.executable, args=[str(script)], cwd=tmp)
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+                    self.assertEqual(set(tools), {"list_tasklists", "list_tasks", "get_task"})
+                    schema = tools["list_tasks"].inputSchema
+                    self.assertEqual(schema["required"], ["list_id"])
+                    self.assertTrue({"completed_min", "completed_max", "due_min", "due_max"}
+                                    <= schema["properties"].keys())
+                    result = await session.call_tool("list_tasks", {
+                        "list_id": "l1", "completed_min": "2026-12-07T00:00:00-06:00",
+                        "completed_max": "2026-12-13T23:59:59.999999-06:00",
+                        "due_min": "2026-12-01", "due_max": "2026-12-31"})
+                    self.assertFalse(result.isError, result)
+                    self.assertEqual(json.loads(result.content[0].text)["items"][0]["title"], "Done")
+                    self.assertIsNone(result.structuredContent)
+                    result = await session.call_tool("list_tasks", {"list_id": "l1",
+                        "completed_min": "2026-12-14", "completed_max": "2026-12-07"})
                     self.assertTrue(result.isError)
 
 
